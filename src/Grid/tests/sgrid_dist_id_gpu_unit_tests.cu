@@ -1,4 +1,10 @@
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <ostream>
+#include <string>
+#include <vector>
 #define BOOST_TEST_DYN_LINK
 
 #include "config.h"
@@ -144,6 +150,46 @@ BOOST_AUTO_TEST_CASE( sgrid_gpu_test_base )
 }
 
 
+// Read n big-endian floats
+static std::vector<float> read_vtk_floats(std::istream & in, size_t n)
+{
+	std::vector<unsigned char> raw(4*n);
+	in.read((char *)raw.data(),raw.size());
+
+	std::vector<float> val(in ? n : 0);
+
+	for (size_t i = 0 ; i < val.size() ; i++)
+	{
+		uint32_t u = (uint32_t)raw[4*i] << 24 | (uint32_t)raw[4*i+1] << 16 | (uint32_t)raw[4*i+2] << 8 | raw[4*i+3];
+		std::memcpy(&val[i],&u,sizeof(float));
+	}
+
+	return val;
+}
+
+// Read back a binary VTK file with points and scalar float properties, return the number of points
+static size_t read_vtk_points(const std::string & file, std::vector<float> & pos, std::vector<std::vector<float>> & prp)
+{
+	std::ifstream in(file,std::ios::binary);
+	std::string line;
+	size_t n = 0;
+
+	while (std::getline(in,line))
+	{
+		if (line.compare(0,7,"POINTS ") == 0)
+		{
+			n = std::stoul(line.substr(7));
+			pos = read_vtk_floats(in,3*n);
+		}
+		else if (line.compare(0,9,"VERTICES ") == 0)
+		{in.ignore(2*n*sizeof(int));}
+		else if (line.compare(0,13,"LOOKUP_TABLE ") == 0)
+		{prp.push_back(read_vtk_floats(in,n));}
+	}
+
+	return n;
+}
+
 BOOST_AUTO_TEST_CASE( sgrid_gpu_test_output )
 {
 	auto & v_cl = create_vcluster();
@@ -177,14 +223,65 @@ BOOST_AUTO_TEST_CASE( sgrid_gpu_test_output )
 
 	gdist.write("sgrid_gpu_output");
 
-	std::string file_test("sgrid_gpu_output_" + std::to_string(v_cl.size()) + "_" + std::to_string(v_cl.rank())  + ".vtk");
 	std::string file("sgrid_gpu_output_" + std::to_string(v_cl.rank()) + ".vtk");
 
 	#ifndef HAVE_OSX
-	bool test = compare(file,"test_data/" + file_test);
+	if (v_cl.size() == 1)
+	{
+		bool test = compare(file,"test_data/sgrid_gpu_output_1_0.vtk");
 
-	BOOST_REQUIRE_EQUAL(true,test);
+		BOOST_REQUIRE_EQUAL(true,test);
+	}
 	#endif
+
+	// Which processor writes a point depends on how the domain is split, so with more processors
+	// check that together they write every point of the box once, with the right values
+
+	std::vector<float> pos;
+	std::vector<std::vector<float>> prp;
+	size_t n = read_vtk_points(file,pos,prp);
+
+	// the two properties are the value and the domain flag
+	bool complete = pos.size() == 3*n && prp.size() == 2 && prp[0].size() == n && prp[1].size() == n;
+
+	// Count the errors and check them after the sum: if only one processor stops here
+	// the others wait for it forever
+
+	size_t wrong = complete ? 0 : 1;
+	std::vector<size_t> written(sz[0]*sz[1],0);
+
+	for (size_t i = 0 ; complete && i < n ; i++)
+	{
+		long int x = std::lround(pos[3*i]*sz[0]);
+		long int y = std::lround(pos[3*i+1]*sz[1]);
+
+		if (x < 0 || y < 0 || x >= (long int)sz[0] || y >= (long int)sz[1])
+		{
+			wrong++;
+			continue;
+		}
+
+		bool match = std::fabs(pos[3*i] - (float)x/sz[0]) < 1e-6f;
+		match &= std::fabs(pos[3*i+1] - (float)y/sz[1]) < 1e-6f;
+		match &= pos[3*i+2] == 0.0f;
+		match &= prp[0][i] == c + x + y;
+		match &= prp[1][i] == 1.0f;
+
+		wrong += (match == false);
+		written[x + y*sz[0]]++;
+	}
+
+	v_cl.sum(wrong);
+	for (size_t i = 0 ; i < written.size() ; i++)	{v_cl.sum(written[i]);}
+	v_cl.execute();
+
+	BOOST_REQUIRE_EQUAL(wrong,0ul);
+
+	for (size_t y = 0 ; y < sz[1] ; y++)
+	{
+		for (size_t x = 0 ; x < sz[0] ; x++)
+		{BOOST_REQUIRE_EQUAL(written[x + y*sz[0]],(size_t)box.isInside(Point<2,size_t>({x,y})));}
+	}
 }
 
 template<typename grid, typename box_type>
