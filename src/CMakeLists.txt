@@ -90,11 +90,6 @@ else()
 	add_library(ofpm_pdata_dl SHARED lib/pdata.cpp)
 	add_library(ofpm_pdata_python SHARED lib/pdata_python.cpp)
 
-	set_property(TARGET pdata PROPERTY CUDA_ARCHITECTURES OFF)
-	set_property(TARGET ofpm_pdata PROPERTY CUDA_ARCHITECTURES OFF)
-	set_property(TARGET ofpm_pdata_dl PROPERTY CUDA_ARCHITECTURES OFF)
-	set_property(TARGET ofpm_pdata_python PROPERTY CUDA_ARCHITECTURES OFF)
-
 endif()
 
 add_dependencies(pdata ofpmmemory)
@@ -582,7 +577,9 @@ if(NOT DOBC EQUAL 1)
 	target_link_libraries(binary_config_shared INTERFACE ${CMAKE_INSTALL_PREFIX}/openfpm_devices/lib/libofpmmemory_dl.so )
 	target_link_libraries(binary_config_shared INTERFACE ${CMAKE_INSTALL_PREFIX}/openfpm_pdata/lib/libofpm_pdata_dl.so )
 
-	target_link_libraries(binary_config_ INTERFACE ${CUDA_LIBRARIES} )
+	if (CUDA_ON_BACKEND STREQUAL "CUDA")
+		target_link_libraries(binary_config_ INTERFACE CUDA::cudart_static)
+	endif()
 	if (TARGET openfpm_numerics_component)
 		target_link_libraries(openfpm_numerics_component INTERFACE
 			binary_config)
